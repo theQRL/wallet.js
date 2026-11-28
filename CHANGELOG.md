@@ -1,3 +1,9 @@
+## [6.3.1](https://github.com/theQRL/wallet.js/compare/v6.3.0...v6.3.1) (2026-11-28)
+
+### Bug Fixes
+
+* **ci:** downgrade semantic-release to v25 and update Node.js LTS pin ([2c07643](https://github.com/theQRL/wallet.js/commit/2c0764301478a82b093b78008d688873d57e2bea))
+
 ## [6.3.0](https://github.com/theQRL/wallet.js/compare/v6.2.7...v6.3.0) (2026-09-17)
 
 ### Features

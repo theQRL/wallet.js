@@ -49,6 +49,21 @@ updates:
       # ideally merged alongside a release that is actively watched.
       - dependency-name: "semantic-release"
         update-types: ["version-update:semver-major"]
+      # The v8 release plugins require Node >=26.13 and
+      # @semantic-release/core >=1.0.0. Keep them with semantic-release@25
+      # until the release pipeline moves to the new core.
+      - dependency-name: "@semantic-release/changelog"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@semantic-release/exec"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@semantic-release/git"
+        update-types: ["version-update:semver-major"]
+      # Node 20 is in the CI matrix; fast-check@5 needs >=22.12 and
+      # rollup@5 needs >=22.22.
+      - dependency-name: "fast-check"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "rollup"
+        update-types: ["version-update:semver-major"]
     commit-message:
       prefix: "deps"
 

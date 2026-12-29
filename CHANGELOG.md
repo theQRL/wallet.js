@@ -1,3 +1,9 @@
+## [6.4.1](https://github.com/theQRL/wallet.js/compare/v6.4.0...v6.4.1) (2026-12-29)
+
+### Bug Fixes
+
+* update dependencies ([552d849](https://github.com/theQRL/wallet.js/commit/552d849fd7645c98af1c5ae5a46e3505aeb6f24f))
+
 ## [6.4.0](https://github.com/theQRL/wallet.js/compare/v6.3.1...v6.4.0) (2026-12-14)
 
 ### Features

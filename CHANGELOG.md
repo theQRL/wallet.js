@@ -1,3 +1,9 @@
+## [6.4.2](https://github.com/theQRL/wallet.js/compare/v6.4.1...v6.4.2) (2026-12-31)
+
+### Bug Fixes
+
+* update @theqrl/mldsa87 to 2.2.2 ([d03d05e](https://github.com/theQRL/wallet.js/commit/d03d05eafc352c3c255be085ef1025becab9a270))
+
 ## [6.4.1](https://github.com/theQRL/wallet.js/compare/v6.4.0...v6.4.1) (2026-12-29)
 
 ### Bug Fixes

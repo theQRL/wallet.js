@@ -3,11 +3,34 @@
  * @module wallet/common/seed
  */
 
-import { sha256 } from '@noble/hashes/sha2.js';
+import { shake256 } from '@noble/hashes/sha3.js';
 import { SEED_SIZE, EXTENDED_SEED_SIZE, DESCRIPTOR_SIZE } from './constants.js';
 import { toFixedU8 } from '../../utils/bytes.js';
 import { Descriptor } from './descriptor.js';
 import { isValidWalletType } from './wallettype.js';
+
+/**
+ * `SHAKE256(descriptor || seed, size)` over the 3-byte descriptor and the
+ * 48 seed bytes. The 51-byte input is cleared before returning.
+ * @param {Uint8Array} seedBytes
+ * @param {Descriptor} descriptor
+ * @param {number} size
+ * @param {string} name Calling method, for the error message.
+ * @returns {Uint8Array}
+ */
+function deriveKeySeed(seedBytes, descriptor, size, name) {
+  if (!(descriptor instanceof Descriptor)) {
+    throw new Error(`${name}: descriptor must be a Descriptor instance`);
+  }
+  const input = new Uint8Array(EXTENDED_SEED_SIZE);
+  try {
+    input.set(descriptor.toBytes(), 0);
+    input.set(seedBytes, DESCRIPTOR_SIZE);
+    return Uint8Array.from(shake256(input, { dkLen: size }));
+  } finally {
+    input.fill(0);
+  }
+}
 
 class Seed {
   /**
@@ -24,9 +47,34 @@ class Seed {
     Object.defineProperty(this, 'bytes', { enumerable: false });
   }
 
-  /** @returns {Uint8Array} */
-  hashSHA256() {
-    return Uint8Array.from(sha256(this.bytes));
+  /**
+   * ML-DSA-87 key seed: `SHAKE256(descriptor || seed, 32)`.
+   *
+   * The input is the wallet's full 3-byte descriptor followed by the raw
+   * 48 seed bytes (51 bytes, no other prefix or separator). Matches
+   * go-qrllib's `Seed.HashSHAKE256_32`.
+   *
+   * @param {Descriptor} descriptor The descriptor of the wallet the key
+   *   seed is derived for.
+   * @returns {Uint8Array} 32 bytes.
+   * @throws {Error} If descriptor is not a Descriptor instance.
+   */
+  hashSHAKE256_32(descriptor) {
+    return deriveKeySeed(this.bytes, descriptor, 32, 'hashSHAKE256_32');
+  }
+
+  /**
+   * SPHINCS+-256s key seed: `SHAKE256(descriptor || seed, 96)`. The
+   * SPHINCS+ wallet type is reserved and this library has no wallet for it.
+   * Matches go-qrllib's `Seed.HashSHAKE256_96`.
+   *
+   * @param {Descriptor} descriptor The descriptor of the wallet the key
+   *   seed is derived for.
+   * @returns {Uint8Array} 96 bytes.
+   * @throws {Error} If descriptor is not a Descriptor instance.
+   */
+  hashSHAKE256_96(descriptor) {
+    return deriveKeySeed(this.bytes, descriptor, 96, 'hashSHAKE256_96');
   }
 
   /**

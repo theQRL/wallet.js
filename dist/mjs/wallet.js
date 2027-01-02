@@ -1,6 +1,5 @@
 import { shake256 } from '@noble/hashes/sha3.js';
 import { validatePublicKey, CryptoPublicKeyBytes, CryptoSecretKeyBytes, cryptoSignKeypair, cryptoSign, CryptoBytes, cryptoSignVerify, validateSecretKey } from '@theqrl/mldsa87';
-import { sha256 } from '@noble/hashes/sha2.js';
 import { hexToBytes, bytesToHex } from '@noble/hashes/utils.js';
 
 /**
@@ -481,6 +480,29 @@ function getDescriptorBytes(walletType, metadata = [0, 0]) {
  */
 
 
+/**
+ * `SHAKE256(descriptor || seed, size)` over the 3-byte descriptor and the
+ * 48 seed bytes. The 51-byte input is cleared before returning.
+ * @param {Uint8Array} seedBytes
+ * @param {Descriptor} descriptor
+ * @param {number} size
+ * @param {string} name Calling method, for the error message.
+ * @returns {Uint8Array}
+ */
+function deriveKeySeed(seedBytes, descriptor, size, name) {
+  if (!(descriptor instanceof Descriptor)) {
+    throw new Error(`${name}: descriptor must be a Descriptor instance`);
+  }
+  const input = new Uint8Array(EXTENDED_SEED_SIZE);
+  try {
+    input.set(descriptor.toBytes(), 0);
+    input.set(seedBytes, DESCRIPTOR_SIZE);
+    return Uint8Array.from(shake256(input, { dkLen: size }));
+  } finally {
+    input.fill(0);
+  }
+}
+
 class Seed {
   /**
    * @param {Uint8Array} bytes Exactly 48 bytes.
@@ -496,9 +518,34 @@ class Seed {
     Object.defineProperty(this, 'bytes', { enumerable: false });
   }
 
-  /** @returns {Uint8Array} */
-  hashSHA256() {
-    return Uint8Array.from(sha256(this.bytes));
+  /**
+   * ML-DSA-87 key seed: `SHAKE256(descriptor || seed, 32)`.
+   *
+   * The input is the wallet's full 3-byte descriptor followed by the raw
+   * 48 seed bytes (51 bytes, no other prefix or separator). Matches
+   * go-qrllib's `Seed.HashSHAKE256_32`.
+   *
+   * @param {Descriptor} descriptor The descriptor of the wallet the key
+   *   seed is derived for.
+   * @returns {Uint8Array} 32 bytes.
+   * @throws {Error} If descriptor is not a Descriptor instance.
+   */
+  hashSHAKE256_32(descriptor) {
+    return deriveKeySeed(this.bytes, descriptor, 32, 'hashSHAKE256_32');
+  }
+
+  /**
+   * SPHINCS+-256s key seed: `SHAKE256(descriptor || seed, 96)`. The
+   * SPHINCS+ wallet type is reserved and this library has no wallet for it.
+   * Matches go-qrllib's `Seed.HashSHAKE256_96`.
+   *
+   * @param {Descriptor} descriptor The descriptor of the wallet the key
+   *   seed is derived for.
+   * @returns {Uint8Array} 96 bytes.
+   * @throws {Error} If descriptor is not a Descriptor instance.
+   */
+  hashSHAKE256_96(descriptor) {
+    return deriveKeySeed(this.bytes, descriptor, 96, 'hashSHAKE256_96');
   }
 
   /**
@@ -4960,23 +5007,31 @@ function mnemonicToBin(mnemonic) {
 
 
 /** @typedef {import('../common/seed.js').Seed} Seed */
+/** @typedef {import('../common/descriptor.js').Descriptor} Descriptor */
 
 /**
  * Generate a keypair.
  *
  * Note: ML-DSA-87 (FIPS 204) requires a 32-byte seed for key generation.
  * QRL uses a 48-byte seed for mnemonic compatibility across wallet types.
- * SHA-256 hashing reduces the 48-byte seed to the required 32 bytes per spec.
+ * Per spec the 32-byte ML-DSA seed is derived with SHAKE256 over the wallet's
+ * 3-byte descriptor followed by the 48-byte seed:
+ * mldsa_seed = SHAKE256(descriptor || seed, 32).
+ * The descriptor MUST be the one the wallet is constructed with (the same
+ * bytes used for address derivation and the signing context).
  * This matches go-qrllib behavior for cross-implementation compatibility.
  *
  * @param {Seed} seed - 48-byte QRL seed (hashed to 32 bytes internally)
+ * @param {Descriptor} descriptor - The wallet's descriptor
  * @returns {{ pk: Uint8Array, sk: Uint8Array }}
+ * @throws {Error} If descriptor is not a Descriptor instance
  */
-function keygen(seed) {
+function keygen(seed, descriptor) {
   const pk = new Uint8Array(CryptoPublicKeyBytes);
   const sk = new Uint8Array(CryptoSecretKeyBytes);
-  // FIPS 204 requires 32-byte seed; hash 48-byte QRL seed to derive it
-  const seedBytes = new Uint8Array(seed.hashSHA256());
+  // FIPS 204 requires 32-byte seed; derive it as
+  // SHAKE256(3-byte descriptor || 48-byte QRL seed, 32)
+  const seedBytes = seed.hashSHAKE256_32(descriptor);
   try {
     cryptoSignKeypair(seedBytes, pk, sk);
     return { pk, sk };
@@ -5242,7 +5297,7 @@ class Wallet {
     let sk;
     try {
       const seed = new Seed(seedBytes);
-      const keypair = keygen(seed);
+      const keypair = keygen(seed, descriptor);
       sk = keypair.sk;
       return new Wallet({ descriptor, seed, pk: keypair.pk, sk });
     } finally {
@@ -5269,7 +5324,7 @@ class Wallet {
     let sk;
     let seedBytes;
     try {
-      const keypair = keygen(seed);
+      const keypair = keygen(seed, descriptor);
       sk = keypair.sk;
       // Copy the caller's Seed so no secret-bearing state is shared across
       // the API boundary; zeroize the transient byte buffer once wrapped.
@@ -5290,7 +5345,7 @@ class Wallet {
     const seed = extendedSeed.getSeed();
     let sk;
     try {
-      const keypair = keygen(seed);
+      const keypair = keygen(seed, descriptor);
       sk = keypair.sk;
       return new Wallet({ descriptor, seed, pk: keypair.pk, sk });
     } finally {

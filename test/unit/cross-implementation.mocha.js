@@ -75,7 +75,7 @@ describe('Cross-Implementation Verification', () => {
   describe('Deterministic Key Derivation', () => {
     /**
      * Key derivation in wallet.js:
-     * (pk, sk) = ML-DSA-87.KeyGen(SHA256(seed))
+     * (pk, sk) = ML-DSA-87.KeyGen(SHAKE256(descriptor || seed, 32))
      *
      * This ensures the same seed always produces the same keys.
      */

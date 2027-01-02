@@ -35,7 +35,7 @@ wallet.js uses **ML-DSA-87** (FIPS 204) for digital signatures via the `@theqrl/
 ```
 Seed (48 bytes, random)
     │
-    ├── SHA-256 ──► ML-DSA-87 KeyGen ──► (pk, sk)
+    ├── SHAKE-256(Descriptor || Seed, 32) ──► ML-DSA-87 KeyGen ──► (pk, sk)
     │
     └── Descriptor (3 bytes) + Seed ──► Extended Seed (51 bytes)
                                               │
@@ -143,13 +143,13 @@ This is a typo-detection layer, not an authentication mechanism. An attacker who
 
 ## Seed Derivation
 
-ML-DSA-87 (FIPS 204) requires a 32-byte seed for key generation. QRL uses a 48-byte seed for mnemonic compatibility across wallet types. The seed is hashed with SHA-256 to derive the required 32-byte ML-DSA seed:
+ML-DSA-87 (FIPS 204) requires a 32-byte seed for key generation. QRL uses a 48-byte seed for mnemonic compatibility across wallet types. The required 32-byte ML-DSA seed is derived with SHAKE-256 (32-byte output) over the wallet's full 3-byte descriptor followed by the raw 48 seed bytes — 51 bytes of input, descriptor first, no other prefix or separator. For a standard wallet this is SHAKE-256 over the extended seed:
 
 ```
-48-byte QRL Seed → SHA-256 → 32-byte ML-DSA-87 Seed → Key Generation
+3-byte Descriptor || 48-byte QRL Seed → SHAKE-256(descriptor || seed, 32) → 32-byte ML-DSA-87 Seed → Key Generation
 ```
 
-This is by design for FIPS 204 compliance and go-qrllib cross-implementation compatibility. The 256-bit entropy in the derived seed provides full security for ML-DSA-87's NIST Level 5.
+The descriptor is the same one used for address derivation and the signing context, so key material is domain-separated per wallet type. This is by design for FIPS 204 compliance and go-qrllib cross-implementation compatibility. The 256-bit entropy in the derived seed provides full security for ML-DSA-87's NIST Level 5.
 
 ---
 
@@ -505,7 +505,7 @@ The Montgomery reduction and other arithmetic operations in `@theqrl/mldsa87` us
 | Package | Purpose | Security Notes |
 |---------|---------|----------------|
 | `@theqrl/mldsa87` | ML-DSA-87 signatures; `validatePublicKey` for the [weak-key](#public-key-validation) check | Audited; FIPS 204 compliant |
-| `@noble/hashes` | SHA-256, SHAKE-256 | Widely audited; constant-time |
+| `@noble/hashes` | SHAKE-256 | Widely audited; constant-time |
 
 ### Bundled Dependencies in the CJS Artifact
 

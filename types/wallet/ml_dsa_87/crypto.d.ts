@@ -1,17 +1,25 @@
 export type Seed = import("../common/seed.js").Seed;
+export type Descriptor = import("../common/descriptor.js").Descriptor;
 /** @typedef {import('../common/seed.js').Seed} Seed */
+/** @typedef {import('../common/descriptor.js').Descriptor} Descriptor */
 /**
  * Generate a keypair.
  *
  * Note: ML-DSA-87 (FIPS 204) requires a 32-byte seed for key generation.
  * QRL uses a 48-byte seed for mnemonic compatibility across wallet types.
- * SHA-256 hashing reduces the 48-byte seed to the required 32 bytes per spec.
+ * Per spec the 32-byte ML-DSA seed is derived with SHAKE256 over the wallet's
+ * 3-byte descriptor followed by the 48-byte seed:
+ * mldsa_seed = SHAKE256(descriptor || seed, 32).
+ * The descriptor MUST be the one the wallet is constructed with (the same
+ * bytes used for address derivation and the signing context).
  * This matches go-qrllib behavior for cross-implementation compatibility.
  *
  * @param {Seed} seed - 48-byte QRL seed (hashed to 32 bytes internally)
+ * @param {Descriptor} descriptor - The wallet's descriptor
  * @returns {{ pk: Uint8Array, sk: Uint8Array }}
+ * @throws {Error} If descriptor is not a Descriptor instance
  */
-export function keygen(seed: Seed): {
+export function keygen(seed: Seed, descriptor: Descriptor): {
     pk: Uint8Array;
     sk: Uint8Array;
 };

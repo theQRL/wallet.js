@@ -21,7 +21,7 @@ concurrency:
 # Bump deliberately: update the SHA + date, then run this workflow via
 # workflow_dispatch before merging.
 env:
-  GO_QRLLIB_PIN: 393467aa6883372b0861b5a3efe11354b5097632 # v0.10.0 (2026-09-17)
+  GO_QRLLIB_PIN: d938d08630132afbb5e9b917f146b8e427fd5986 # v0.12.0 (2027-01-02)
 
 jobs:
   mldsa87-cross-verify:
@@ -71,3 +71,13 @@ jobs:
           echo "=== Verifying go-qrllib ML-DSA-87 signature with wallet.js ==="
           node .github/cross-verify/wallet_verify.js
           echo "go-qrllib -> wallet.js: PASSED"
+
+      # The sign/verify steps above pass even if the two implementations
+      # derive different keys from the same seed (each verifies against the
+      # public key it is handed). Both sign scripts use the same fixed seed,
+      # so assert the derived public key and address are identical.
+      - name: Compare seed derivation (public key and address)
+        run: |
+          echo "=== Comparing wallet.js and go-qrllib seed derivation ==="
+          node .github/cross-verify/wallet_compare_derivation.js
+          echo "wallet.js == go-qrllib derivation: PASSED"

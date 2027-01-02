@@ -128,7 +128,7 @@ class Wallet {
     let sk;
     try {
       const seed = new Seed(seedBytes);
-      const keypair = keygen(seed);
+      const keypair = keygen(seed, descriptor);
       sk = keypair.sk;
       return new Wallet({ descriptor, seed, pk: keypair.pk, sk });
     } finally {
@@ -155,7 +155,7 @@ class Wallet {
     let sk;
     let seedBytes;
     try {
-      const keypair = keygen(seed);
+      const keypair = keygen(seed, descriptor);
       sk = keypair.sk;
       // Copy the caller's Seed so no secret-bearing state is shared across
       // the API boundary; zeroize the transient byte buffer once wrapped.
@@ -176,7 +176,7 @@ class Wallet {
     const seed = extendedSeed.getSeed();
     let sk;
     try {
-      const keypair = keygen(seed);
+      const keypair = keygen(seed, descriptor);
       sk = keypair.sk;
       return new Wallet({ descriptor, seed, pk: keypair.pk, sk });
     } finally {

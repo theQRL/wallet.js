@@ -228,19 +228,6 @@ function clean(...arrays) {
         arrays[i].fill(0);
     }
 }
-/**
- * Creates a DataView for byte-level manipulation.
- * @param arr - source typed array
- * @returns DataView over the same buffer region.
- * @example
- * Create a DataView over an existing buffer.
- * ```ts
- * createView(new Uint8Array(4));
- * ```
- */
-function createView(arr) {
-    return new DataView(arr.buffer, arr.byteOffset, arr.byteLength);
-}
 /** Whether the current platform is little-endian. */
 const isLE = /* @__PURE__ */ (() => new Uint8Array(new Uint32Array([0x11223344]).buffer)[0] === 0x44)();
 /**
@@ -480,43 +467,6 @@ function _digestOutput(hash) {
         throw error;
     }
 }
-/**
- * Wraps a stateful hash with a bounded direct path for ordinary byte arrays.
- * Algorithm-specific padding, scratch leasing, reentry, and cleanup remain inside `direct`.
- * @param stateful - Existing createHasher-compatible fallback.
- * @param maxLen - Largest input length accepted by the direct path, inclusive.
- * @param direct - Closed short-input implementation.
- * @param onlyDefaultOpts - Whether any supplied options object must use the stateful path.
- * @returns Frozen callable hash with the stateful wrapper's public metadata.
- * @example
- * Wrap a one-block implementation whose padding accepts at most 55 input bytes.
- * ```ts
- * const hash = _wrapShortHash(stateful, 55, direct);
- * ```
- */
-function _wrapShortHash(stateful, maxLen, direct, onlyDefaultOpts = false) {
-    const U8_PROTOTYPE = Uint8Array.prototype;
-    const GET_PROTOTYPE = Object.getPrototypeOf;
-    const IS_VIEW = ArrayBuffer.isView;
-    const HAS_OWN = Object.prototype.hasOwnProperty;
-    const GET_TAG = Object.getOwnPropertyDescriptor(GET_PROTOTYPE(U8_PROTOTYPE), Symbol.toStringTag).get;
-    const oneShot = (msg, opts) =>
-    // These intrinsic checks cannot invoke input-controlled code: Proxies fail isView before
-    // getPrototypeOf, while subclasses, Buffer, cross-realm views, and forged metadata stay on the
-    // stateful path. Passing all checks guarantees a plain Uint8Array, so abytes(msg) is skipped.
-    (onlyDefaultOpts && opts !== undefined) ||
-        !IS_VIEW(msg) ||
-        GET_PROTOTYPE(msg) !== U8_PROTOTYPE ||
-        GET_TAG.call(msg) !== 'Uint8Array' ||
-        HAS_OWN.call(msg, 'length') ||
-        HAS_OWN.call(msg, 'buffer') ||
-        HAS_OWN.call(msg, 'byteOffset') ||
-        HAS_OWN.call(msg, 'byteLength') ||
-        msg.length > maxLen
-        ? stateful(msg, opts)
-        : direct(msg, msg.length);
-    return Object.freeze(Object.assign(oneShot, stateful));
-}
 function _initHasher(hashC, hashCons, info) {
     const tmp = hashCons(undefined);
     hashC.outputLen = tmp.outputLen;
@@ -526,34 +476,6 @@ function _initHasher(hashC, hashCons, info) {
     if (info)
         Object.assign(hashC, info);
     return Object.freeze(hashC);
-}
-/**
- * Internal factory for library-owned fixed-output hashes with static metadata and `outputLen`.
- * Avoids pulling `checkOpts` and `_checkOutputLength` into tree-shaken bundles.
- * @param hashCons - hash constructor or factory
- * @param info - library-owned metadata such as DER OID
- * @returns Frozen callable hash wrapper with `.create()`.
- * @example
- * ```ts
- * import { _createHasher } from '@noble/hashes/utils.js';
- * import { sha256 } from '@noble/hashes/sha2.js';
- * const wrapped = _createHasher(sha256.create);
- * wrapped(new Uint8Array([1]));
- * ```
- * @internal
- */
-function _createHasher(hashCons, info) {
-    const hashC = (msg, opts) => {
-        const h = hashCons(opts);
-        try {
-            return h.update(msg).digest();
-        }
-        catch (error) {
-            h.destroy();
-            throw error;
-        }
-    };
-    return _initHasher(hashC, hashCons, info);
 }
 /**
  * Internal factory for library-owned XOF / variable-output hashes. Validates `outputLen` before
@@ -3471,454 +3393,6 @@ function getAddressFromPKAndDescriptor(pk, descriptor) {
 }
 
 /**
- * Internal helpers for u64.
- * BigUint64Array is too slow as per 2026, so we implement it using
- * Uint32Array.
- * @privateRemarks TODO: re-check {@link https://issues.chromium.org/issues/42212588}
- * @module
- */
-// Split a JS number into u32 halves without a BigInt allocation. Exact only for integers
-// `0 <= n < 2**53`; callers use it on byte / bit counters, which JS length math caps far below
-// that (an ArrayBuffer cannot exceed 2**53 - 1 bytes).
-const fromNumH = (n) => (n / 2 ** 32) | 0;
-const fromNumL = (n) => n >>> 0;
-// Drop-in replacement for `view.setBigUint64(byteOffset, BigInt(n), isLE)` without the per-call
-// BigInt allocation. Same `n < 2**53` precondition as `fromNumH`/`fromNumL`.
-function setU64FromNum(view, byteOffset, n, isLE) {
-    const h = fromNumH(n);
-    const l = fromNumL(n);
-    view.setUint32(byteOffset, isLE ? l : h, isLE);
-    view.setUint32(byteOffset + 4, isLE ? h : l, isLE);
-}
-
-/**
- * Internal Merkle-Damgard hash utils.
- * @module
- */
-/**
- * Merkle-Damgard hash construction base class.
- * Could be used to create MD5, RIPEMD, SHA1, SHA2.
- * Accepts only byte-aligned `Uint8Array` input, even when the underlying spec describes bit
- * strings with partial-byte tails.
- * @param blockLen - internal block size in bytes
- * @param outputLen - digest size in bytes
- * @param padOffset - trailing length field size in bytes
- * @param isLE - whether length and state words are encoded in little-endian
- * @example
- * Use a concrete subclass to get the shared Merkle-Damgard update/digest flow.
- * ```ts
- * import { _SHA1 } from '@noble/hashes/legacy.js';
- * const hash = new _SHA1();
- * hash.update(new Uint8Array([97, 98, 99]));
- * hash.digest();
- * ```
- */
-class HashMD {
-    blockLen;
-    outputLen;
-    canXOF = false;
-    padOffset;
-    isLE;
-    // For partial updates less than block size
-    buffer;
-    view;
-    finished = false;
-    length = 0;
-    pos = 0;
-    destroyed = false;
-    constructor(blockLen, outputLen, padOffset, isLE) {
-        anumber(blockLen, 'blockLen');
-        anumber(outputLen, 'outputLen');
-        anumber(padOffset, 'padOffset');
-        abool(isLE, 'isLE');
-        this.blockLen = blockLen;
-        this.outputLen = outputLen;
-        this.padOffset = padOffset;
-        this.isLE = isLE;
-        this.buffer = new Uint8Array(blockLen);
-        this.view = createView(this.buffer);
-    }
-    update(data) {
-        aexists(this);
-        abytes(data);
-        const { view, buffer, blockLen } = this;
-        const len = data.length;
-        let processed = false;
-        for (let pos = 0; pos < len;) {
-            const take = Math.min(blockLen - this.pos, len - pos);
-            // Fast path only when there is no buffered partial block: `take === blockLen` implies
-            // `this.pos === 0`, so we can process full blocks directly from the input view.
-            if (take === blockLen) {
-                // A lone full block (e.g. HMAC's key pad) is cheaper to copy through the internal buffer
-                // than to wrap in a fresh DataView. Wipe the copy: it may be key material. The byteLength
-                // check keeps the DataView RangeError for inputs whose `length` overstates their bytes.
-                if (len - pos < 2 * blockLen && data.byteLength - pos >= blockLen) {
-                    buffer.set(len === blockLen ? data : data.subarray(pos, pos + blockLen));
-                    this.process(view, 0);
-                    buffer.fill(0);
-                    pos += blockLen;
-                    processed = true;
-                    continue;
-                }
-                const dataView = createView(data);
-                for (; blockLen <= len - pos; pos += blockLen)
-                    this.process(dataView, pos);
-                processed = true;
-                continue;
-            }
-            // When the whole input is buffered in one go (common for short messages), passing `data`
-            // directly avoids allocating a subarray view.
-            buffer.set(pos === 0 && take === len ? data : data.subarray(pos, pos + take), this.pos);
-            this.pos += take;
-            pos += take;
-            if (this.pos === blockLen) {
-                this.process(view, 0);
-                this.pos = 0;
-                processed = true;
-            }
-        }
-        this.length += data.length;
-        // Shared schedule buffers only pick up input-derived words inside process(); if everything
-        // was buffered without processing, there is nothing to zero.
-        if (processed)
-            this.roundClean();
-        return this;
-    }
-    digestInto(out) {
-        aexists(this);
-        aoutput(out, this);
-        this.finished = true;
-        // Padding
-        // We can avoid allocation of buffer for padding completely if it
-        // was previously not allocated here. But it won't change performance.
-        const { buffer, view, blockLen, isLE } = this;
-        let { pos } = this;
-        // append the bit '1' to the message, then zero-pad the rest of the block
-        buffer[pos++] = 0b10000000;
-        buffer.fill(0, pos);
-        // we have less than padOffset left in buffer, so we cannot put length in
-        // current block, need process it and pad again
-        if (this.padOffset > blockLen - pos) {
-            this.process(view, 0);
-            buffer.fill(0);
-        }
-        // `padOffset` reserves the whole length field. For SHA-384/512 the high 64 bits stay zero from
-        // the padding fill above, and JS will overflow before user input can make that half non-zero.
-        // So we only need to write the low 64 bits here (`length * 8` only scales the exponent of an
-        // integer below 2**53, so the split inside the helper stays exact).
-        setU64FromNum(view, blockLen - 8, this.length * 8, isLE);
-        this.process(view, 0);
-        // The final block above is processed outside update(), so the shared message-schedule
-        // buffers (e.g. SHA256_W) would otherwise retain input-derived words after digest().
-        this.roundClean();
-        const len = this.outputLen;
-        // NOTE: we do division by 4 later, which must be fused in single op with modulo by JIT
-        const outLen = len / 4;
-        const state = this.get();
-        // Subclass-misconfiguration invariant: outputLen must be 32-bit aligned and fit the state.
-        if (len % 4 || outLen > state.length)
-            throw new Error('invalid outputLen');
-        // Plain byte stores: a DataView over `out` would be a fresh allocation on every digest.
-        for (let i = 0, p = 0; i < outLen; i++, p += 4) {
-            const w = state[i];
-            if (isLE) {
-                out[p] = w;
-                out[p + 1] = w >>> 8;
-                out[p + 2] = w >>> 16;
-                out[p + 3] = w >>> 24;
-            }
-            else {
-                out[p] = w >>> 24;
-                out[p + 1] = w >>> 16;
-                out[p + 2] = w >>> 8;
-                out[p + 3] = w;
-            }
-        }
-    }
-    digest() {
-        const { buffer, outputLen } = this;
-        this.digestInto(buffer);
-        // Copy before destroy(): subclasses wipe `buffer` during cleanup, but `digest()` must return
-        // fresh bytes to the caller.
-        const res = buffer.slice(0, outputLen);
-        this.destroy();
-        return res;
-    }
-    _cloneIntoMeta(to) {
-        const { buffer, length, finished, destroyed, pos } = this;
-        to.destroyed = destroyed;
-        to.finished = finished;
-        to.length = length;
-        to.pos = pos;
-        // Only partial-block bytes need copying: when `length % blockLen === 0`, `pos === 0` and
-        // later `update()` / `digestInto()` overwrite `to.buffer` from the start before reading it.
-        if (pos)
-            to.buffer.set(buffer); // Avoid a hot modulo guard.
-        return to;
-    }
-    clone() {
-        return this._cloneInto();
-    }
-}
-/**
- * Initial SHA-2 state: fractional parts of square roots of first 16 primes 2..53.
- * Check out `test/misc/sha2-gen-iv.js` for recomputation guide.
- */
-/**
- * Derives the first 32 fractional bits of `fn(p)` for the first `out.length` primes `p`, verified
- * against a 32-bit rolling checksum (`31 * h + w`) so a broken root implementation fails fast.
- * @param out - destination typed array to fill
- * @param fn - root function (`Math.sqrt` or `Math.cbrt`)
- * @param check - expected 32-bit signed polynomial checksum over the derived words
- * @returns The filled `out` array.
- * @throws If the derived words fail the integrity checksum. {@link Error}
- * @example
- * ```ts
- * import { _primeRoots } from '@noble/hashes/_md.js';
- * const iv = _primeRoots(new Uint32Array(8), Math.sqrt, -1516613119);
- * ```
- * @internal
- */
-function _primeRoots(out, fn, check) {
-    let h = 0;
-    for (let p = 2, i = 0; i < out.length; p++) {
-        let d = 2;
-        while (p % d)
-            d++;
-        if (d === p) {
-            const w = ((fn(p) % 1) * 2 ** 32) | 0;
-            out[i++] = w;
-            h = ((h << 5) - h + w) | 0;
-        }
-    }
-    if (h !== check)
-        throw new Error('invalid SHA2 constants');
-    return out;
-}
-/** Initial SHA256 state from RFC 6234 §6.1: the first 32 bits of the fractional parts of the
- * square roots of the first eight prime numbers. Exported as a shared table; callers must treat
- * it as read-only because constructors copy words from it by index. */
-const SHA256_IV = /* @__PURE__ */ _primeRoots(
-/* @__PURE__ */ new Uint32Array(8), Math.sqrt, -1516613119);
-
-/**
- * SHA2 hash function. A.k.a. sha256, sha384, sha512, sha512_224, sha512_256.
- * SHA256 is the fastest hash implementable in JS, even faster than Blake3.
- * Check out {@link https://www.rfc-editor.org/rfc/rfc4634 | RFC 4634} and
- * {@link https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.180-4.pdf | FIPS 180-4}.
- * @module
- */
-/**
- * SHA-224 / SHA-256 round constants from RFC 6234 §5.1: the first 32 bits
- * of the cube roots of the first 64 primes (2..311).
- * Derived at import time with a 32-bit integrity checksum (~6,483-ULP margin to nearest boundary).
- */
-const SHA256_K = /* @__PURE__ */ _primeRoots(
-/* @__PURE__ */ new Int32Array(64), Math.cbrt, -366505483);
-/**
- * Reusable 16-word rolling SHA-224 / SHA-256 message schedule (off-heap Int32Array avoids
- * V8 on-heap pointer arithmetic and JSC bit-31 deopts). Shared with the short one-shot path.
- */
-const SHA256_W = /* @__PURE__ */ new Int32Array(/* @__PURE__ */ new ArrayBuffer(64));
-// Reuse the rolling schedule and chaining state for short one-shot calls. Reentrant calls get
-// private scratch; both are wiped after every call, including exceptional exits.
-let sha256OneShotBusy = false;
-function setBig32(out, pos, word) {
-    out[pos] = word >>> 24;
-    out[pos + 1] = word >>> 16;
-    out[pos + 2] = word >>> 8;
-    out[pos + 3] = word;
-}
-/** Reusable SHA-224 / SHA-256 chaining state for short one-shot calls. */
-const SHA256_S = /* @__PURE__ */ new Int32Array(8);
-// Shared two-round ring compressor used by both SHA2_32B.process() and the short one-shot path.
-// S is the chaining value (updated in place); W is the loaded block and is clobbered. S and W are
-// Int32Arrays: JSC deoptimizes Uint32Array loads with bit 31 set.
-// This stays outside the lease's try/finally: wrapping the hot loop in a finally region prevents
-// V8 from optimizing it.
-// BEGIN generated SHA-256 compression
-// Generated by test/misc/unrolled-sha2.js from FIPS 180-4. Do not edit by hand.
-// prettier-ignore
-function sha256Compress(S, W) {
-    let A = S[0], B = S[1], C = S[2], D = S[3], E = S[4], F = S[5], G = S[6], H = S[7];
-    let T1 = 0, T2 = 0;
-    for (let i = 0; i < 64; i += 2) {
-        const j = i & 15;
-        let w0 = W[j];
-        if (i >= 16) {
-            const W15 = W[(j + 1) & 15], W2 = W[(j + 14) & 15];
-            w0 = (((w0 + (((W15 >>> 7) | (W15 << 25)) ^ ((W15 >>> 18) | (W15 << 14)) ^ (W15 >>> 3))) | 0) + ((W[(j + 9) & 15] + (((W2 >>> 17) | (W2 << 15)) ^ ((W2 >>> 19) | (W2 << 13)) ^ (W2 >>> 10))) | 0)) | 0;
-            W[j] = w0;
-        }
-        T1 = (((((H + SHA256_K[i]) | 0) + w0) | 0) + (G ^ (E & (F ^ G)))) | 0;
-        T1 = (T1 + (((E >>> 6) | (E << 26)) ^ ((E >>> 11) | (E << 21)) ^ ((E >>> 25) | (E << 7)))) | 0;
-        T2 = ((((A >>> 2) | (A << 30)) ^ ((A >>> 13) | (A << 19)) ^ ((A >>> 22) | (A << 10))) + ((A & B) ^ (C & (A ^ B)))) | 0;
-        H = G;
-        G = F;
-        F = E;
-        E = (D + T1) | 0;
-        D = C;
-        C = B;
-        B = A;
-        A = (T1 + T2) | 0;
-        const j1 = (i + 1) & 15;
-        let w1 = W[j1];
-        if (i >= 16) {
-            const W15 = W[(j1 + 1) & 15], W2 = W[(j1 + 14) & 15];
-            w1 = (((w1 + (((W15 >>> 7) | (W15 << 25)) ^ ((W15 >>> 18) | (W15 << 14)) ^ (W15 >>> 3))) | 0) + ((W[(j1 + 9) & 15] + (((W2 >>> 17) | (W2 << 15)) ^ ((W2 >>> 19) | (W2 << 13)) ^ (W2 >>> 10))) | 0)) | 0;
-            W[j1] = w1;
-        }
-        T1 = (((((H + SHA256_K[i + 1]) | 0) + w1) | 0) + (G ^ (E & (F ^ G)))) | 0;
-        T1 = (T1 + (((E >>> 6) | (E << 26)) ^ ((E >>> 11) | (E << 21)) ^ ((E >>> 25) | (E << 7)))) | 0;
-        T2 = ((((A >>> 2) | (A << 30)) ^ ((A >>> 13) | (A << 19)) ^ ((A >>> 22) | (A << 10))) + ((A & B) ^ (C & (A ^ B)))) | 0;
-        H = G;
-        G = F;
-        F = E;
-        E = (D + T1) | 0;
-        D = C;
-        C = B;
-        B = A;
-        A = (T1 + T2) | 0;
-    }
-    S[0] = (A + S[0]) | 0;
-    S[1] = (B + S[1]) | 0;
-    S[2] = (C + S[2]) | 0;
-    S[3] = (D + S[3]) | 0;
-    S[4] = (E + S[4]) | 0;
-    S[5] = (F + S[5]) | 0;
-    S[6] = (G + S[6]) | 0;
-    S[7] = (H + S[7]) | 0;
-}
-// END generated SHA-256 compression
-// Messages of 0..55 bytes pad to one block and 56..119 bytes to exactly two. Both geometries go
-// through one loop and one compressor: separately spelled-out one- and two-block cores would
-// each carry another textual copy of the round function into every sha256 bundle.
-// The caller owns and wipes W and S.
-function sha256OneShotCore(input, len, IV, outputLen, W, S) {
-    // The exported IV tables are mutable for backwards compatibility; read them on every call.
-    // Native conversion avoids JSC int32-overflow OSR exits on bit-31 IV words.
-    S.set(IV);
-    for (let start = 0;; start += 64) {
-        // Message bytes inside this block: 0 when the second block holds only padding.
-        const blockLen = Math.min(64, Math.max(0, len - start));
-        let pos = 0;
-        for (; pos + 4 <= blockLen; pos += 4) {
-            const offset = start + pos;
-            W[pos >>> 2] =
-                (input[offset] << 24) |
-                    (input[offset + 1] << 16) |
-                    (input[offset + 2] << 8) |
-                    input[offset + 3];
-        }
-        // Initialize every remaining padding word, even if a stateful call used W earlier.
-        for (let i = pos >>> 2; i < 16; i++)
-            W[i] = 0;
-        let word = 0;
-        let shift = 24;
-        for (; pos < blockLen; pos++, shift -= 8)
-            word |= input[start + pos] << shift;
-        // The 0x80 terminator follows the last message byte: it lands in the block where the message
-        // ends, which is the second one only if the message fills the first block completely.
-        if (len >= start && blockLen < 64)
-            W[pos >>> 2] = word | (0x80 << shift);
-        // The 64-bit length needs 8 bytes after the terminator; len <= 119 keeps the high word zero.
-        const last = len - start < 56;
-        if (last)
-            W[15] = len * 8;
-        sha256Compress(S, W);
-        if (last)
-            break;
-    }
-    const out = new Uint8Array(outputLen);
-    for (let pos = 0; pos < outputLen; pos += 4)
-        setBig32(out, pos, S[pos >>> 2]);
-    return out;
-}
-function sha256HashOneShot(input, len, IV, outputLen) {
-    const shared = !sha256OneShotBusy;
-    const W = shared ? SHA256_W : new Int32Array(16);
-    const S = shared ? SHA256_S : new Int32Array(8);
-    if (shared)
-        sha256OneShotBusy = true;
-    try {
-        return sha256OneShotCore(input, len, IV, outputLen, W, S);
-    }
-    finally {
-        for (let i = 0; i < 16; i++)
-            W[i] = 0;
-        for (let i = 0; i < 8; i++)
-            S[i] = 0;
-        if (shared)
-            sha256OneShotBusy = false;
-    }
-}
-function sha256Wrap(stateful, IV) {
-    const outputLen = stateful.outputLen;
-    return _wrapShortHash(stateful, 119, (input, len) => sha256HashOneShot(input, len, IV, outputLen));
-}
-/** Internal SHA-224 / SHA-256 compression engine from RFC 6234 §6.2. */
-class SHA2_32B extends HashMD {
-    // Chaining value in one Int32Array(8), updated in place by the shared sha256Compress().
-    S;
-    constructor(outputLen, IV) {
-        super(64, outputLen, 8, false);
-        const S = new Int32Array(8);
-        S.set(IV);
-        this.S = S;
-    }
-    get() {
-        // Live view, not a copy: `digestInto()` only reads `outputLen / 4` words from it, and a copy
-        // would leave an unwipeable duplicate of the state behind.
-        return this.S;
-    }
-    _cloneInto(to) {
-        (to ||= new this.constructor()).S.set(this.S);
-        return this._cloneIntoMeta(to);
-    }
-    process(view, offset) {
-        for (let i = 0; i < 16; i++, offset += 4)
-            SHA256_W[i] = view.getInt32(offset, false);
-        sha256Compress(this.S, SHA256_W);
-    }
-    roundClean() {
-        for (let i = 0; i < 16; i++)
-            SHA256_W[i] = 0;
-    }
-    destroy() {
-        // HashMD callers route post-destroy usability through `destroyed`; zeroizing alone still leaves
-        // update()/digest() callable on reused instances.
-        this.destroyed = true;
-        this.buffer.fill(0);
-        for (let i = 0; i < 8; i++)
-            this.S[i] = 0;
-    }
-}
-/** Internal SHA-256 hash class grounded in RFC 6234 §6.2. */
-class _SHA256 extends SHA2_32B {
-    constructor() {
-        super(32, SHA256_IV);
-    }
-}
-/**
- * SHA2-256 hash function from RFC 4634. In JS it's the fastest: even faster than Blake3. Some info:
- *
- * - Trying 2^128 hashes would get 50% chance of collision, using birthday attack.
- * - BTC network is doing 2^70 hashes/sec (2^95 hashes/year) as per 2025.
- * - Each sha256 hash is executing 2^18 bit operations.
- * - Good 2024 ASICs can do 200Th/sec with 3500 watts of power, corresponding to 2^36 hashes/joule.
- * @param msg - message bytes to hash
- * @param opts - Reserved hash options.
- * @returns Digest bytes.
- * @example
- * Hash a message with SHA2-256.
- * ```ts
- * sha256(new Uint8Array([97, 98, 99]));
- * ```
- */
-const sha256 = /* @__PURE__ */ sha256Wrap(
-/* @__PURE__ */ _createHasher(() => new _SHA256(), /* @__PURE__ */ oidNist(0x01)), SHA256_IV);
-
-/**
  * Shared byte/hex utils used across modules.
  * @module utils/bytes
  */
@@ -4117,6 +3591,29 @@ function getDescriptorBytes(walletType, metadata = [0, 0]) {
  */
 
 
+/**
+ * `SHAKE256(descriptor || seed, size)` over the 3-byte descriptor and the
+ * 48 seed bytes. The 51-byte input is cleared before returning.
+ * @param {Uint8Array} seedBytes
+ * @param {Descriptor} descriptor
+ * @param {number} size
+ * @param {string} name Calling method, for the error message.
+ * @returns {Uint8Array}
+ */
+function deriveKeySeed(seedBytes, descriptor, size, name) {
+  if (!(descriptor instanceof Descriptor)) {
+    throw new Error(`${name}: descriptor must be a Descriptor instance`);
+  }
+  const input = new Uint8Array(EXTENDED_SEED_SIZE);
+  try {
+    input.set(descriptor.toBytes(), 0);
+    input.set(seedBytes, DESCRIPTOR_SIZE);
+    return Uint8Array.from(shake256(input, { dkLen: size }));
+  } finally {
+    input.fill(0);
+  }
+}
+
 class Seed {
   /**
    * @param {Uint8Array} bytes Exactly 48 bytes.
@@ -4132,9 +3629,34 @@ class Seed {
     Object.defineProperty(this, 'bytes', { enumerable: false });
   }
 
-  /** @returns {Uint8Array} */
-  hashSHA256() {
-    return Uint8Array.from(sha256(this.bytes));
+  /**
+   * ML-DSA-87 key seed: `SHAKE256(descriptor || seed, 32)`.
+   *
+   * The input is the wallet's full 3-byte descriptor followed by the raw
+   * 48 seed bytes (51 bytes, no other prefix or separator). Matches
+   * go-qrllib's `Seed.HashSHAKE256_32`.
+   *
+   * @param {Descriptor} descriptor The descriptor of the wallet the key
+   *   seed is derived for.
+   * @returns {Uint8Array} 32 bytes.
+   * @throws {Error} If descriptor is not a Descriptor instance.
+   */
+  hashSHAKE256_32(descriptor) {
+    return deriveKeySeed(this.bytes, descriptor, 32, 'hashSHAKE256_32');
+  }
+
+  /**
+   * SPHINCS+-256s key seed: `SHAKE256(descriptor || seed, 96)`. The
+   * SPHINCS+ wallet type is reserved and this library has no wallet for it.
+   * Matches go-qrllib's `Seed.HashSHAKE256_96`.
+   *
+   * @param {Descriptor} descriptor The descriptor of the wallet the key
+   *   seed is derived for.
+   * @returns {Uint8Array} 96 bytes.
+   * @throws {Error} If descriptor is not a Descriptor instance.
+   */
+  hashSHAKE256_96(descriptor) {
+    return deriveKeySeed(this.bytes, descriptor, 96, 'hashSHAKE256_96');
   }
 
   /**
@@ -8596,23 +8118,31 @@ function mnemonicToBin(mnemonic) {
 
 
 /** @typedef {import('../common/seed.js').Seed} Seed */
+/** @typedef {import('../common/descriptor.js').Descriptor} Descriptor */
 
 /**
  * Generate a keypair.
  *
  * Note: ML-DSA-87 (FIPS 204) requires a 32-byte seed for key generation.
  * QRL uses a 48-byte seed for mnemonic compatibility across wallet types.
- * SHA-256 hashing reduces the 48-byte seed to the required 32 bytes per spec.
+ * Per spec the 32-byte ML-DSA seed is derived with SHAKE256 over the wallet's
+ * 3-byte descriptor followed by the 48-byte seed:
+ * mldsa_seed = SHAKE256(descriptor || seed, 32).
+ * The descriptor MUST be the one the wallet is constructed with (the same
+ * bytes used for address derivation and the signing context).
  * This matches go-qrllib behavior for cross-implementation compatibility.
  *
  * @param {Seed} seed - 48-byte QRL seed (hashed to 32 bytes internally)
+ * @param {Descriptor} descriptor - The wallet's descriptor
  * @returns {{ pk: Uint8Array, sk: Uint8Array }}
+ * @throws {Error} If descriptor is not a Descriptor instance
  */
-function keygen(seed) {
+function keygen(seed, descriptor) {
   const pk = new Uint8Array(CryptoPublicKeyBytes);
   const sk = new Uint8Array(CryptoSecretKeyBytes);
-  // FIPS 204 requires 32-byte seed; hash 48-byte QRL seed to derive it
-  const seedBytes = new Uint8Array(seed.hashSHA256());
+  // FIPS 204 requires 32-byte seed; derive it as
+  // SHAKE256(3-byte descriptor || 48-byte QRL seed, 32)
+  const seedBytes = seed.hashSHAKE256_32(descriptor);
   try {
     cryptoSignKeypair(seedBytes, pk, sk);
     return { pk, sk };
@@ -8878,7 +8408,7 @@ class Wallet {
     let sk;
     try {
       const seed = new Seed(seedBytes);
-      const keypair = keygen(seed);
+      const keypair = keygen(seed, descriptor);
       sk = keypair.sk;
       return new Wallet({ descriptor, seed, pk: keypair.pk, sk });
     } finally {
@@ -8905,7 +8435,7 @@ class Wallet {
     let sk;
     let seedBytes;
     try {
-      const keypair = keygen(seed);
+      const keypair = keygen(seed, descriptor);
       sk = keypair.sk;
       // Copy the caller's Seed so no secret-bearing state is shared across
       // the API boundary; zeroize the transient byte buffer once wrapped.
@@ -8926,7 +8456,7 @@ class Wallet {
     const seed = extendedSeed.getSeed();
     let sk;
     try {
-      const keypair = keygen(seed);
+      const keypair = keygen(seed, descriptor);
       sk = keypair.sk;
       return new Wallet({ descriptor, seed, pk: keypair.pk, sk });
     } finally {

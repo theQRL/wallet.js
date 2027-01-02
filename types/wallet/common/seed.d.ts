@@ -11,8 +11,30 @@ export class Seed {
      */
     constructor(bytes: Uint8Array);
     bytes: Uint8Array<ArrayBuffer>;
-    /** @returns {Uint8Array} */
-    hashSHA256(): Uint8Array;
+    /**
+     * ML-DSA-87 key seed: `SHAKE256(descriptor || seed, 32)`.
+     *
+     * The input is the wallet's full 3-byte descriptor followed by the raw
+     * 48 seed bytes (51 bytes, no other prefix or separator). Matches
+     * go-qrllib's `Seed.HashSHAKE256_32`.
+     *
+     * @param {Descriptor} descriptor The descriptor of the wallet the key
+     *   seed is derived for.
+     * @returns {Uint8Array} 32 bytes.
+     * @throws {Error} If descriptor is not a Descriptor instance.
+     */
+    hashSHAKE256_32(descriptor: Descriptor): Uint8Array;
+    /**
+     * SPHINCS+-256s key seed: `SHAKE256(descriptor || seed, 96)`. The
+     * SPHINCS+ wallet type is reserved and this library has no wallet for it.
+     * Matches go-qrllib's `Seed.HashSHAKE256_96`.
+     *
+     * @param {Descriptor} descriptor The descriptor of the wallet the key
+     *   seed is derived for.
+     * @returns {Uint8Array} 96 bytes.
+     * @throws {Error} If descriptor is not a Descriptor instance.
+     */
+    hashSHAKE256_96(descriptor: Descriptor): Uint8Array;
     /**
      * Copy of internal seed bytes.
      * @returns {Uint8Array}
